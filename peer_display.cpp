@@ -82,6 +82,9 @@ static bool justify = true;
 static int highlight = 0;
 static std::string selected_addr;
 static int selected_node = -1;
+static std::string saved_addr;   // selection before mismatch
+static int saved_node = -1;
+static bool was_mismatch = false;
 static bool show_history = false;
 static std::string filter;
 static bool filter_mode = false;
@@ -181,6 +184,14 @@ static Element render_ui() {
     Elements body;
     bool dry = shm->dry_run.load();
     bool mismatch = shm->parse_mismatch.load();
+    if (mismatch && !was_mismatch) {
+        saved_addr = selected_addr;
+        saved_node = selected_node;
+    } else if (!mismatch && was_mismatch && !saved_addr.empty()) {
+        selected_addr = saved_addr;
+        selected_node = saved_node;
+    }
+    was_mismatch = mismatch;
 
     static uint32_t last_fidget = 0;
     static auto last_change = std::chrono::steady_clock::now();
@@ -230,7 +241,11 @@ static Element render_ui() {
         const NodeState& st = shm->nodes[n];
         body.push_back(text(std::string("=== ") + st.name + " ===") | bold | color(Color::Cyan));
         if (st.last_error[0]) {
-            body.push_back(text(std::string("  ") + st.last_error) | color(Color::Red));
+            visible_peers.push_back(nullptr);
+            peer_body_lines.push_back((int)body.size());
+            peer_nodes.push_back(n);
+            bool sel = (highlight == (int)visible_peers.size() - 1);
+            body.push_back(text(std::string(sel ? "> " : "  ") + st.last_error) | color(Color::Red));
             return;
         }
         body.push_back(text("  peers=" + std::to_string(st.peer_count) +
@@ -309,7 +324,7 @@ static Element render_ui() {
     pthread_mutex_unlock(&shm->mutex);
 
     if (highlight >= (int)visible_peers.size()) highlight = std::max(0, (int)visible_peers.size() - 1);
-    if (highlight >= 0 && highlight < (int)visible_peers.size()) {
+    if (highlight >= 0 && highlight < (int)visible_peers.size() && visible_peers[highlight]) {
         selected_addr = visible_peers[highlight]->addr;
         if (highlight < (int)peer_nodes.size()) selected_node = peer_nodes[highlight];
     }
@@ -334,6 +349,10 @@ static Element render_ui() {
 
     Elements right;
     if (!visible_peers.empty() && highlight >= 0 && highlight < (int)visible_peers.size()) {
+        if (visible_peers[highlight] == nullptr) {
+            right.push_back(text("Parse mismatch") | color(Color::Red) | bold);
+            right.push_back(text("Waiting for peer count to match.") | dim);
+        } else {
         const PeerInfo& sel = *visible_peers[highlight];
         right.push_back(text("SELECTED PEER") | bold | color(Color::Yellow));
         right.push_back(text(std::string("addr: ") + sel.addr));
@@ -345,17 +364,30 @@ static Element render_ui() {
         char sb[32]; snprintf(sb, sizeof(sb), "score/100:  %.2f", sel.score_per_100);
         right.push_back(text(sb));
         right.push_back(separator());
-        std::string safe = sel.addr[0] ? sel.addr : sel.ip;
-        for (char& ch : safe) if (ch == ':' || ch == '/' || ch == '\\' || ch == '[' || ch == ']') ch = '_';
-        std::ifstream jf(std::string("peer_json_") + safe + ".txt");
-        if (jf) {
-            std::stringstream ss; ss << jf.rdbuf();
-            std::string pretty = pretty_json(ss.str(), 36);
+        std::string key = sel.ip[0] ? sel.ip : sel.addr;
+        key += "|";
+        key += sel.subver;
+        for (char& ch : key) if (ch == ':' || ch == '/' || ch == '\\' || ch == '[' || ch == ']') ch = '_';
+        std::ifstream db("peers.db");
+        std::string json;
+        if (db) {
+            std::string line;
+            while (std::getline(db, line)) {
+                if (line.rfind(key + "|", 0) == 0) {
+                    auto last = line.rfind('|');
+                    if (last != std::string::npos) json = line.substr(last + 1);
+                    break;
+                }
+            }
+        }
+        if (!json.empty()) {
+            std::string pretty = pretty_json(json, 36);
             std::istringstream ls(pretty);
             std::string ln;
             while (std::getline(ls, ln)) right.push_back(text(ln) | dim);
         } else {
-            right.push_back(text("(JSON not yet written)") | dim);
+            right.push_back(text("(JSON in peers.db after next save)") | dim);
+        }
         }
     } else {
         right.push_back(text("No peer selected") | dim);

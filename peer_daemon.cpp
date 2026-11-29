@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <thread>
 
@@ -128,16 +129,19 @@ struct PeerTrack {
     uint32_t connected_seconds = 0;
     uint32_t last_seen_scan = 0;
     uint32_t last_block_announcement = 0;
-    std::string latest_json;   // most recent getpeerinfo object for this peer
+    float score_per_100 = 0;
+    std::string latest_json;
     std::string last_addr;
 };
 static std::string peer_key(const PeerInfo& p) {
-    // Key by full address (ip:port) so 127.0.0.1:8333 and 127.0.0.1:8334 are distinct
-    std::string k = p.addr[0] ? p.addr : p.ip;
+    // Key by IP + subver. Same IP with same subver is treated as one node.
+    std::string k = p.ip[0] ? p.ip : p.addr;
+    k += "|";
+    k += p.subver;
     for (char& ch : k) if (ch == ':' || ch == '/' || ch == '\\' || ch == '[' || ch == ']') ch = '_';
     return k;
 }
-static std::map<std::string, PeerTrack> peer_registry;
+static std::unordered_map<std::string, PeerTrack> peer_registry;
 static std::mutex registry_mutex;
 static uint32_t scan_counter = 0;
 // Extract a port from an address string
@@ -217,10 +221,12 @@ static void save_peer_db() {
     std::lock_guard<std::mutex> lock(registry_mutex);
     std::ofstream f(PEER_DB, std::ios::trunc);
     if (!f) return;
-    f << "# key|first_resp|conn_sec|last_announcement|last_addr\n";
+    f << "# key|first_resp|conn_sec|last_announcement|last_addr|json\n";
     for (const auto& [key, t] : peer_registry) {
         f << key << '|' << t.first_responder_count << '|' << t.connected_seconds
-          << '|' << t.last_block_announcement << '|' << t.last_addr << '\n';
+          << '|' << t.last_block_announcement << '|' << t.last_addr << '|';
+        for (char c : t.latest_json) f << (c == '|' ? ' ' : c);
+        f << '\n';
     }
 }
 
@@ -251,9 +257,6 @@ static void update_tracking(std::vector<PeerInfo>& peers, const std::string& raw
             }
             if (obj_start != std::string::npos && obj_end < raw_json.size()) {
                 t.latest_json = raw_json.substr(obj_start, obj_end - obj_start + 1);
-                std::string safe = peer_key(p);
-                std::ofstream jf(std::string("peer_json_") + safe + ".txt");
-                if (jf) jf << t.latest_json;
             }
             size_t ann = raw_json.find("\"last_block_announcement\"", pos);
             if (ann != std::string::npos && ann < pos + 2000) {
@@ -270,28 +273,25 @@ static void update_tracking(std::vector<PeerInfo>& peers, const std::string& raw
         p.first_responder_count = t.first_responder_count;
         p.connected_seconds = t.connected_seconds;
         float blocks_seen = std::max(1.0f, t.connected_seconds / 600.0f);
-        p.score_per_100 = (t.first_responder_count * 100.0f) / blocks_seen;
+        t.score_per_100 = (t.first_responder_count * 100.0f) / blocks_seen;
+        p.score_per_100 = t.score_per_100;
     }
 }
 
 static void write_csv() {
     std::lock_guard<std::mutex> lock(registry_mutex);
-    std::vector<std::pair<std::string, PeerTrack>> sorted(peer_registry.begin(), peer_registry.end());
+    std::vector<std::pair<const std::string*, const PeerTrack*>> sorted;
+    sorted.reserve(peer_registry.size());
+    for (const auto& [k, t] : peer_registry) sorted.emplace_back(&k, &t);
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-        float ba = std::max(1.0f, a.second.connected_seconds / 600.0f);
-        float bb = std::max(1.0f, b.second.connected_seconds / 600.0f);
-        float sa = (a.second.first_responder_count * 100.0f) / ba;
-        float sb = (b.second.first_responder_count * 100.0f) / bb;
-        return sa > sb;
+        return a.second->score_per_100 > b.second->score_per_100;
     });
     std::ofstream f("peers_seen.csv");
     if (!f) return;
     f << "addr,score_per_100\n";
     for (const auto& [ip, t] : sorted) {
-        float blocks = std::max(1.0f, t.connected_seconds / 600.0f);
-        float score = (t.first_responder_count * 100.0f) / blocks;
-        f << ip << " # score=" << score << " first_resp=" << t.first_responder_count
-          << " conn_sec=" << t.connected_seconds << "\n";
+        f << *ip << " # score=" << t->score_per_100 << " first_resp=" << t->first_responder_count
+          << " conn_sec=" << t->connected_seconds << "\n";
     }
 }
 // Normalize an address for matching: strip port, return canonical host.
@@ -889,7 +889,7 @@ static void scanner_thread(NodeConfig cfg, int node_idx, int gen) {
         ensure_keep_and_inject(cfg, peers);
 
         update_tracking(peers, peer_resp);
-        if (scan_counter % 10 == 0) write_csv();
+        if (scan_counter % 60 == 0) write_csv();
 
         pthread_mutex_lock(&shm->mutex);
         NodeState& st = shm->nodes[node_idx];
