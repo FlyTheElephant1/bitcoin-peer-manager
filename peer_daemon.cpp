@@ -143,6 +143,7 @@ static std::string peer_key(const PeerInfo& p) {
 }
 static std::unordered_map<std::string, PeerTrack> peer_registry;
 static std::mutex registry_mutex;
+static bool registry_dirty = false;
 static uint32_t scan_counter = 0;
 // Extract a port from an address string
 static std::string normalize_addr(const std::string& raw);
@@ -219,6 +220,7 @@ static void load_peer_db() {
 
 static void save_peer_db() {
     std::lock_guard<std::mutex> lock(registry_mutex);
+    if (!registry_dirty) return;
     std::ofstream f(PEER_DB, std::ios::trunc);
     if (!f) return;
     f << "# key|first_resp|conn_sec|last_announcement|last_addr|json\n";
@@ -228,6 +230,7 @@ static void save_peer_db() {
         for (char c : t.latest_json) f << (c == '|' ? ' ' : c);
         f << '\n';
     }
+    registry_dirty = false;
 }
 
 static void update_tracking(std::vector<PeerInfo>& peers, const std::string& raw_json) {
@@ -235,6 +238,7 @@ static void update_tracking(std::vector<PeerInfo>& peers, const std::string& raw
     scan_counter++;
     for (auto& p : peers) {
         auto& t = peer_registry[peer_key(p)];
+        registry_dirty = true;
         t.connected_seconds += SCAN_INTERVAL_SEC;
         t.last_seen_scan = scan_counter;
         t.last_addr = p.addr;
