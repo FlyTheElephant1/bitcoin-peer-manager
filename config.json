@@ -8,7 +8,8 @@
       "keep_peers": ["192.168.1.100:8333", "192.168.1.101"],
       "inject_peers": ["10.0.0.5:8333"],
       "enforce_blake2b": true,
-      "enforce_bip110": false
+      "enforce_bip110": false,
+      "light": true
     },
     {
       "name": "bip110sha256d",
@@ -18,7 +19,8 @@
       "keep_peers": ["192.168.1.102:8333"],
       "inject_peers": [],
       "enforce_blake2b": false,
-      "enforce_bip110": true
+      "enforce_bip110": true,
+      "light": true
     }
   ]
 }

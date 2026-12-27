@@ -93,6 +93,9 @@ struct NodeConfig {
     std::vector<std::string> inject_peers; // always addnode these
     bool enforce_blake2b = false;
     bool enforce_bip110 = false;
+    // Light mode is the Sift rule. It is on unless the config says false,
+    // and it leaves the peer database, scores, and inject list alone.
+    bool light = true;
 };
 
 static std::vector<NodeConfig> NODES;
@@ -160,6 +163,8 @@ struct PeerJson {
     std::string_view subver;
     int id = -1;
     bool has_id = false;
+    bool inbound = false;
+    int conntime = 0;
     bool has_announcement = false;
     uint32_t last_block_announcement = 0;
     size_t stable_hash = 0;          // hash of the fields not in TIMER_FIELDS
@@ -273,6 +278,10 @@ static size_t parse_peer_object(std::string_view s, size_t i, PeerJson& pj) {
             pj.servicesnames = val;
         } else if (key == "subver") {
             pj.subver = json_str_inner(val);
+        } else if (key == "inbound") {
+            pj.inbound = val.size() >= 4 && val.compare(0, 4, "true") == 0;
+        } else if (key == "conntime") {
+            pj.conntime = std::atoi(std::string(val).c_str());
         } else if (key == "last_block_announcement") {
             pj.last_block_announcement = std::atoi(std::string(val).c_str());
             pj.has_announcement = true;
@@ -682,6 +691,7 @@ static bool load_config(const std::string& path, std::string& error_out) {
         if (!single.empty()) n.keep_peers.push_back(single);
         n.enforce_blake2b = extract_bool(obj, "enforce_blake2b");
         n.enforce_bip110 = extract_bool(obj, "enforce_bip110");
+        n.light = extract_bool(obj, "light", true);
 
         if (n.name.empty() || n.host.empty()) {
             error_out = "Node missing name or host";
@@ -879,6 +889,59 @@ static void apply_ban(const NodeConfig& n, const std::string& addr, int nodeid) 
     }
 }
 
+// /Satoshi:32.1.0/ or a newer Core version. Used only by light mode.
+static bool satoshi_at_least_32_1(std::string_view sub) {
+    auto p = sub.find("/Satoshi:");
+    if (p == std::string_view::npos) return false;
+    p += 9;
+    auto read = [&](int& out) {
+        if (p >= sub.size() || sub[p] < '0' || sub[p] > '9') return false;
+        out = 0;
+        while (p < sub.size() && sub[p] >= '0' && sub[p] <= '9') {
+            out = out * 10 + (sub[p] - '0');
+            ++p;
+        }
+        return true;
+    };
+    int major = 0, minor = 0, patch = 0;
+    if (!read(major) || p >= sub.size() || sub[p++] != '.') return false;
+    if (!read(minor) || p >= sub.size() || sub[p++] != '.') return false;
+    if (!read(patch)) return false;
+    if (major != 32) return major > 32;
+    if (minor != 1) return minor > 1;
+    return patch >= 0;
+}
+
+// Blake peers stay. Up to two oldest inbound Core 32.1.0+ peers stay.
+// Everyone else is disconnected. Nothing is written to the peer database.
+static void apply_light_filter(const NodeConfig& cfg, std::vector<PeerInfo>& peers,
+                               const std::vector<PeerJson>& objs, int& banned, int& banned_this_pass) {
+    struct Spare { size_t index; int conntime; };
+    std::vector<Spare> core;
+    for (size_t i = 0; i < peers.size() && i < objs.size(); ++i) {
+        if (peers[i].has_blake2b) continue;
+        if (!objs[i].inbound || !satoshi_at_least_32_1(objs[i].subver)) continue;
+        core.push_back({i, objs[i].conntime});
+    }
+    std::sort(core.begin(), core.end(), [](const Spare& a, const Spare& b) {
+        return a.conntime < b.conntime;
+    });
+    std::vector<char> keep(peers.size(), 0);
+    for (size_t i = 0; i < core.size() && i < 2; ++i) keep[core[i].index] = 1;
+    for (size_t i = 0; i < peers.size() && i < objs.size(); ++i) {
+        if (peers[i].has_blake2b || keep[i]) {
+            if (keep[i]) peers[i].is_keep = true;
+            continue;
+        }
+        peers[i].banned = true;
+        banned++;
+        banned_this_pass++;
+        std::cout << "[LIGHT] " << cfg.name << " disconnect id=" << peers[i].nodeid
+                  << " " << (objs[i].subver.empty() ? std::string_view("(none)") : objs[i].subver) << "\n";
+        apply_ban(cfg, peers[i].addr, peers[i].nodeid);
+    }
+}
+
 static void ensure_keep_and_inject(const NodeConfig& n, const std::vector<PeerInfo>& current) {
     auto already = [&](const std::string& peer) {
         for (const auto& p : current) {
@@ -956,7 +1019,9 @@ static void scanner_thread(NodeConfig cfg, int node_idx, int gen) {
         int banned = 0;
         int total = (int)peers.size();
         int banned_this_pass = 0;
-        for (size_t pi = 0; pi < peers.size(); ++pi) {
+        if (cfg.light) {
+            apply_light_filter(cfg, peers, peer_objs, banned, banned_this_pass);
+        } else for (size_t pi = 0; pi < peers.size(); ++pi) {
             auto& p = peers[pi];
             bool is_keep = false;
             for (const auto& k : cfg.keep_peers) {
@@ -1044,10 +1109,11 @@ static void scanner_thread(NodeConfig cfg, int node_idx, int gen) {
                 apply_ban(cfg, p.addr, p.nodeid);
             }
         }
-        ensure_keep_and_inject(cfg, peers);
-
-        update_tracking(peers, peer_objs);
-        if (scan_counter % 60 == 0) write_csv();
+        if (!cfg.light) {
+            ensure_keep_and_inject(cfg, peers);
+            update_tracking(peers, peer_objs);
+            if (scan_counter % 60 == 0) write_csv();
+        }
 
         pthread_mutex_lock(&shm->mutex);
         NodeState& st = shm->nodes[node_idx];
@@ -1147,11 +1213,13 @@ int main(int argc, char** argv) {
     strncpy(shm->config_path, cfg_path.c_str(), sizeof(shm->config_path)-1);
     load_dry_run();
     check_githash_and_force_dry();
-    load_peer_db();
+    bool full_mode = false;
+    for (const auto& n : NODES) if (!n.light) full_mode = true;
+    if (full_mode) load_peer_db();
 
-    std::thread db_saver([] {
+    std::thread db_saver([full_mode] {
         int since_forced = 0;
-        while (running.load()) {
+        while (full_mode && running.load()) {
             std::this_thread::sleep_for(std::chrono::seconds(DB_SAVE_INTERVAL_SEC));
             if (!running.load()) break;
             since_forced += DB_SAVE_INTERVAL_SEC;
@@ -1168,7 +1236,8 @@ int main(int argc, char** argv) {
 
     std::cout << "Bitcoin Peer Scanner " << GIT_COMMIT_HASH << "\n";
     std::cout << "Daemon running. Shared memory: " << SHM_NAME << "\n";
-    std::cout << "Nodes: " << NODES.size() << "  Dry-run: " << (shm->dry_run.load() ? "ON" : "OFF") << "\n";
+    std::cout << "Nodes: " << NODES.size() << "  Dry-run: " << (shm->dry_run.load() ? "ON" : "OFF")
+              << "  Light: " << (full_mode ? "mixed" : "ON") << "\n";
     for (const auto& n : NODES) {
         std::cout << "  " << n.name << " keep=[";
         for (size_t i = 0; i < n.keep_peers.size(); ++i) std::cout << (i?",":"") << n.keep_peers[i];
@@ -1187,7 +1256,7 @@ int main(int argc, char** argv) {
     running.store(false);
     shm->daemon_running.store(false);
     save_dry_run();
-    save_peer_db(true);
+    if (full_mode) save_peer_db(true);
     for (auto& t : scanner_threads) if (t.joinable()) t.join();
     if (db_saver.joinable()) db_saver.join();
     if (watcher.joinable()) watcher.join();
