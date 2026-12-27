@@ -13,6 +13,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -28,6 +29,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <thread>
+#include <functional>
 
 // =============================================================================
 // Shared memory layout
@@ -132,6 +134,7 @@ struct PeerTrack {
     float score_per_100 = 0;
     std::string latest_json;
     std::string last_addr;
+    size_t stable_hash = 0;  // non-timer hash of this key's peers, not stored in peers.db
 };
 static std::string peer_key(const PeerInfo& p) {
     // Key by IP + subver. Same IP with same subver is treated as one node.
@@ -141,6 +144,185 @@ static std::string peer_key(const PeerInfo& p) {
     for (char& ch : k) if (ch == ':' || ch == '/' || ch == '\\' || ch == '[' || ch == ']') ch = '_';
     return k;
 }
+// =============================================================================
+// getpeerinfo splitter
+// =============================================================================
+// The getpeerinfo response is walked once per scan. Each peer object is cut
+// out as a view and the fields we need are picked from that object only, so
+// the parser, tracking and local-pair checks never search the whole response.
+// Views point into the response string and are valid for one scan.
+struct PeerJson {
+    std::string_view obj;            // whole {...} of this peer
+    std::string_view addr;
+    std::string_view addrbind;
+    std::string_view addrlocal;
+    std::string_view servicesnames;  // the [...] array
+    std::string_view subver;
+    int id = -1;
+    bool has_id = false;
+    bool has_announcement = false;
+    uint32_t last_block_announcement = 0;
+    size_t stable_hash = 0;          // hash of the fields not in TIMER_FIELDS
+};
+
+// Fields that move on every scan (clocks, byte and ping counters, sync
+// progress). They are still kept in latest_json, but a change in them alone
+// does not make a registry entry dirty.
+static bool is_timer_field(std::string_view key) {
+    static const char* TIMER_FIELDS[] = {
+        "lastsend", "lastrecv", "last_transaction", "last_block",
+        "bytessent", "bytesrecv", "bytessent_per_msg", "bytesrecv_per_msg",
+        "cpu_load", "conntime", "timeoffset", "pingtime", "minping", "pingwait",
+        "presynced_headers", "synced_headers", "synced_blocks", "inflight",
+        "addr_processed", "addr_rate_limited",
+    };
+    for (const char* f : TIMER_FIELDS) if (key == f) return true;
+    return false;
+}
+
+static void hash_mix(size_t& h, std::string_view v) {
+    h ^= std::hash<std::string_view>{}(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+}
+
+static const size_t JSON_NPOS = std::string_view::npos;
+
+static size_t json_skip_ws(std::string_view s, size_t i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+    return i;
+}
+
+// Returns the index one past the value starting at i, or JSON_NPOS if cut short.
+static size_t json_skip_value(std::string_view s, size_t i) {
+    if (i >= s.size()) return JSON_NPOS;
+    char c = s[i];
+    if (c == '"') {
+        for (++i; i < s.size(); ++i) {
+            if (s[i] == '\\') ++i;
+            else if (s[i] == '"') return i + 1;
+        }
+        return JSON_NPOS;
+    }
+    if (c == '{' || c == '[') {
+        int depth = 0;
+        for (; i < s.size(); ++i) {
+            char d = s[i];
+            if (d == '"') {
+                i = json_skip_value(s, i);
+                if (i == JSON_NPOS) return JSON_NPOS;
+                --i;
+            } else if (d == '{' || d == '[') {
+                depth++;
+            } else if (d == '}' || d == ']') {
+                if (--depth == 0) return i + 1;
+            }
+        }
+        return JSON_NPOS;
+    }
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+           s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') ++i;
+    return i;
+}
+
+// Calls fn(key, value) for each top-level field of the object at s[i].
+// Returns the index one past the closing '}', or JSON_NPOS if malformed.
+template <class F>
+static size_t json_for_each_field(std::string_view s, size_t i, F&& fn) {
+    if (i >= s.size() || s[i] != '{') return JSON_NPOS;
+    i = json_skip_ws(s, i + 1);
+    if (i < s.size() && s[i] == '}') return i + 1;
+    while (i < s.size() && s[i] == '"') {
+        size_t kend = json_skip_value(s, i);
+        if (kend == JSON_NPOS) return JSON_NPOS;
+        std::string_view key = s.substr(i + 1, kend - i - 2);
+        i = json_skip_ws(s, kend);
+        if (i >= s.size() || s[i] != ':') return JSON_NPOS;
+        i = json_skip_ws(s, i + 1);
+        size_t vend = json_skip_value(s, i);
+        if (vend == JSON_NPOS) return JSON_NPOS;
+        fn(key, s.substr(i, vend - i));
+        i = json_skip_ws(s, vend);
+        if (i < s.size() && s[i] == ',') { i = json_skip_ws(s, i + 1); continue; }
+        if (i < s.size() && s[i] == '}') return i + 1;
+        return JSON_NPOS;
+    }
+    return JSON_NPOS;
+}
+
+static std::string_view json_str_inner(std::string_view v) {
+    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') return v.substr(1, v.size() - 2);
+    return {};
+}
+
+// Parses one peer object at s[i], fills pj. Returns end index or JSON_NPOS.
+static size_t parse_peer_object(std::string_view s, size_t i, PeerJson& pj) {
+    size_t end = json_for_each_field(s, i, [&](std::string_view key, std::string_view val) {
+        if (!is_timer_field(key)) {
+            hash_mix(pj.stable_hash, key);
+            hash_mix(pj.stable_hash, val);
+        }
+        if (key == "id") {
+            pj.id = std::atoi(std::string(val).c_str());
+            pj.has_id = true;
+        } else if (key == "addr") {
+            pj.addr = json_str_inner(val);
+        } else if (key == "addrbind") {
+            pj.addrbind = json_str_inner(val);
+        } else if (key == "addrlocal") {
+            pj.addrlocal = json_str_inner(val);
+        } else if (key == "servicesnames") {
+            pj.servicesnames = val;
+        } else if (key == "subver") {
+            pj.subver = json_str_inner(val);
+        } else if (key == "last_block_announcement") {
+            pj.last_block_announcement = std::atoi(std::string(val).c_str());
+            pj.has_announcement = true;
+        }
+    });
+    if (end != JSON_NPOS) pj.obj = s.substr(i, end - i);
+    return end;
+}
+
+// Splits {"result":[{peer},{peer},...],...} into per-peer objects in one pass.
+static std::vector<PeerJson> split_peers(const std::string& json) {
+    std::vector<PeerJson> out;
+    std::string_view s(json);
+    size_t i = json_skip_ws(s, 0);
+    if (i >= s.size() || s[i] != '{') return out;
+    i = json_skip_ws(s, i + 1);
+    while (i < s.size() && s[i] == '"') {
+        size_t kend = json_skip_value(s, i);
+        if (kend == JSON_NPOS) return out;
+        std::string_view key = s.substr(i + 1, kend - i - 2);
+        i = json_skip_ws(s, kend);
+        if (i >= s.size() || s[i] != ':') return out;
+        i = json_skip_ws(s, i + 1);
+        if (key == "result" && i < s.size() && s[i] == '[') {
+            i = json_skip_ws(s, i + 1);
+            while (i < s.size() && s[i] != ']') {
+                size_t end;
+                if (s[i] == '{') {
+                    PeerJson pj;
+                    end = parse_peer_object(s, i, pj);
+                    if (end == JSON_NPOS) return out;   // cut short: keep complete peers
+                    out.push_back(pj);
+                } else {
+                    end = json_skip_value(s, i);
+                    if (end == JSON_NPOS) return out;
+                }
+                i = json_skip_ws(s, end);
+                if (i < s.size() && s[i] == ',') i = json_skip_ws(s, i + 1);
+            }
+            return out;
+        }
+        size_t vend = json_skip_value(s, i);
+        if (vend == JSON_NPOS) return out;
+        i = json_skip_ws(s, vend);
+        if (i < s.size() && s[i] == ',') i = json_skip_ws(s, i + 1);
+        else break;
+    }
+    return out;
+}
+
 static std::unordered_map<std::string, PeerTrack> peer_registry;
 static std::mutex registry_mutex;
 static bool registry_dirty = false;
@@ -148,6 +330,8 @@ static uint32_t scan_counter = 0;
 // Extract a port from an address string
 static std::string normalize_addr(const std::string& raw);
 static const char* PEER_DB = "peers.db";
+static const int DB_SAVE_INTERVAL_SEC = 60;        // write if dirty
+static const int DB_FORCED_SAVE_INTERVAL_SEC = 600; // write timers even if not dirty
 
 static std::string port_of(const std::string& addr) {
     auto c = addr.rfind(':');
@@ -156,23 +340,15 @@ static std::string port_of(const std::string& addr) {
 
 // True if two nodes have complementary 127.0.0.1 connections
 // (A sees addr:X addrbind:Y, B sees addr:Y addrbind:X)
-static bool is_mutual_local(const std::string& addr, const std::string& raw_json, int my_idx) {
+static bool is_mutual_local(const std::string& addr, const PeerJson& pj, int my_idx) {
     std::string my_port = port_of(addr);
     if (my_port.empty()) return false;
-    // find addrbind or addrlocal near this peer in the JSON
-    size_t pos = raw_json.find(std::string("\"addr\":\"") + addr);
+    // addrbind or addrlocal of this peer's own object
     std::string bind_port;
-    if (pos != std::string::npos) {
-        for (const char* key : {"\"addrbind\"", "\"addrlocal\""}) {
-            size_t bp = raw_json.find(key, pos);
-            if (bp != std::string::npos && bp < pos + 500) {
-                size_t q1 = raw_json.find('"', bp + strlen(key) + 1);
-                size_t q2 = (q1 != std::string::npos) ? raw_json.find('"', q1+1) : std::string::npos;
-                if (q1 != std::string::npos && q2 != std::string::npos)
-                    bind_port = port_of(raw_json.substr(q1+1, q2-q1-1));
-                if (!bind_port.empty()) break;
-            }
-        }
+    for (std::string_view v : {pj.addrbind, pj.addrlocal}) {
+        if (v.data() == nullptr) continue;
+        bind_port = port_of(std::string(v));
+        if (!bind_port.empty()) break;
     }
     if (bind_port.empty()) return false;
     // check other nodes for the reverse pair
@@ -201,26 +377,35 @@ static void load_peer_db() {
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty() || line[0] == '#') continue;
-        // format: ip|first_resp|conn_sec|last_ann|last_addr
-        size_t p1 = line.find('|');
-        if (p1 == std::string::npos) continue;
-        size_t p2 = line.find('|', p1+1);
-        size_t p3 = line.find('|', p2+1);
-        size_t p4 = line.find('|', p3+1);
-        if (p2 == std::string::npos || p3 == std::string::npos) continue;
-        std::string ip = line.substr(0, p1);
+        // format: key|first_resp|conn_sec|last_ann|last_addr|json
+        // key is peer_key() = "ip|subver", so a line has 7 columns.
+        // save_peer_db turns '|' in the JSON into ' ', so only the separators are '|'.
+        std::vector<std::string> col;
+        size_t start = 0;
+        while (true) {
+            size_t bar = line.find('|', start);
+            col.push_back(line.substr(start, bar == std::string::npos ? std::string::npos : bar - start));
+            if (bar == std::string::npos) break;
+            start = bar + 1;
+        }
+        // Other column counts are lines written after an older load_peer_db
+        // misread the file (key without subver); their keys never match.
+        if (col.size() != 7) continue;
         PeerTrack t;
-        t.first_responder_count = std::atoi(line.c_str() + p1 + 1);
-        t.connected_seconds = std::atoi(line.c_str() + p2 + 1);
-        t.last_block_announcement = std::atoi(line.c_str() + p3 + 1);
-        if (p4 != std::string::npos) t.last_addr = line.substr(p4 + 1);
-        peer_registry[ip] = t;
+        t.first_responder_count = std::atoi(col[2].c_str());
+        t.connected_seconds = std::atoi(col[3].c_str());
+        t.last_block_announcement = std::atoi(col[4].c_str());
+        t.last_addr = col[5];
+        t.latest_json = col[6];
+        peer_registry[col[0] + "|" + col[1]] = t;
     }
 }
 
-static void save_peer_db() {
+// Writes peers.db when something other than a timer changed, or when forced
+// (periodic flush of connected_seconds and friends, and shutdown).
+static void save_peer_db(bool force = false) {
     std::lock_guard<std::mutex> lock(registry_mutex);
-    if (!registry_dirty) return;
+    if (!registry_dirty && !force) return;
     std::ofstream f(PEER_DB, std::ios::trunc);
     if (!f) return;
     f << "# key|first_resp|conn_sec|last_announcement|last_addr|json\n";
@@ -233,47 +418,45 @@ static void save_peer_db() {
     registry_dirty = false;
 }
 
-static void update_tracking(std::vector<PeerInfo>& peers, const std::string& raw_json) {
+static void update_tracking(std::vector<PeerInfo>& peers, const std::vector<PeerJson>& objs) {
     std::lock_guard<std::mutex> lock(registry_mutex);
     scan_counter++;
-    for (auto& p : peers) {
-        auto& t = peer_registry[peer_key(p)];
-        registry_dirty = true;
+    // Several connections can share one key (e.g. inbound onion peers all show
+    // as 127.0.0.1 with the same subver). Combine their non-timer hashes per
+    // key, order independent, so they do not mark the entry dirty every scan.
+    // addr is part of the hash, so a change of last_addr is covered too.
+    std::vector<std::string> keys;
+    keys.reserve(peers.size());
+    std::unordered_map<std::string, size_t> key_hash;
+    for (size_t i = 0; i < peers.size(); ++i) {
+        keys.push_back(peer_key(peers[i]));
+        key_hash[keys.back()] += objs[i].stable_hash;
+    }
+    for (size_t i = 0; i < peers.size(); ++i) {
+        auto& p = peers[i];
+        const PeerJson& pj = objs[i];
+        bool changed = peer_registry.find(keys[i]) == peer_registry.end();
+        auto& t = peer_registry[keys[i]];
+        // timer-like: counted, but only flushed with the next real change or forced save
         t.connected_seconds += SCAN_INTERVAL_SEC;
         t.last_seen_scan = scan_counter;
         t.last_addr = p.addr;
-        // write full peer JSON object to a side file for the display
-        size_t pos = raw_json.find(std::string("\"addr\":\"") + p.addr);
-        if (pos != std::string::npos) {
-            size_t obj_start = raw_json.rfind('{', pos);
-            int depth = 0;
-            size_t obj_end = obj_start;
-            bool in_str = false;
-            for (; obj_end < raw_json.size(); ++obj_end) {
-                char c = raw_json[obj_end];
-                if (c == '"' && (obj_end == 0 || raw_json[obj_end-1] != '\\')) in_str = !in_str;
-                if (in_str) continue;
-                if (c == '{') depth++;
-                else if (c == '}') {
-                    depth--;
-                    if (depth == 0) break;
-                }
-            }
-            if (obj_start != std::string::npos && obj_end < raw_json.size()) {
-                t.latest_json = raw_json.substr(obj_start, obj_end - obj_start + 1);
-            }
-            size_t ann = raw_json.find("\"last_block_announcement\"", pos);
-            if (ann != std::string::npos && ann < pos + 2000) {
-                size_t colon = raw_json.find(':', ann);
-                if (colon != std::string::npos) {
-                    uint32_t ts = std::atoi(raw_json.c_str() + colon + 1);
-                    if (ts > t.last_block_announcement && ts > 0) {
-                        t.first_responder_count++;
-                        t.last_block_announcement = ts;
-                    }
-                }
+        // keep the full peer JSON object for peers.db / the display
+        t.latest_json.assign(pj.obj.data(), pj.obj.size());
+        size_t h = key_hash[keys[i]];
+        if (t.stable_hash != h) {
+            t.stable_hash = h;
+            changed = true;
+        }
+        if (pj.has_announcement) {
+            uint32_t ts = pj.last_block_announcement;
+            if (ts > t.last_block_announcement && ts > 0) {
+                t.first_responder_count++;
+                t.last_block_announcement = ts;
+                changed = true;
             }
         }
+        if (changed) registry_dirty = true;
         p.first_responder_count = t.first_responder_count;
         p.connected_seconds = t.connected_seconds;
         float blocks_seen = std::max(1.0f, t.connected_seconds / 600.0f);
@@ -624,25 +807,13 @@ static std::string http_post(const std::string& host, int port,
     return pos == std::string::npos ? "" : resp.substr(pos + 4);
 }
 
-static std::vector<PeerInfo> parse_peers(const std::string& json) {
+static std::vector<PeerInfo> parse_peers(const std::string& json, std::vector<PeerJson>& objs) {
     std::vector<PeerInfo> out;
-    size_t pos = 0;
-    // Look for peer-level "addr" fields. Real peer addrs contain ':' or '.' or are onion/i2p.
-    // Skip anything that looks like a message-type key (feefilter, alert, getaddr, block, etc.)
-    while ((pos = json.find("\"addr\"", pos)) != std::string::npos && out.size() < MAX_PEERS_PER_NODE) {
-        // Make sure this is a key, not a substring
-        if (pos > 0 && json[pos-1] != '{' && json[pos-1] != ',' && json[pos-1] != ' ' && json[pos-1] != '\n') {
-            pos += 6;
-            continue;
-        }
-        size_t colon = json.find(':', pos);
-        if (colon == std::string::npos) break;
-        size_t q1 = json.find('"', colon);
-        if (q1 == std::string::npos) break;
-        size_t q2 = json.find('"', q1 + 1);
-        if (q2 == std::string::npos) break;
-
-        std::string addr = json.substr(q1 + 1, q2 - q1 - 1);
+    objs.clear();
+    for (const PeerJson& pj : split_peers(json)) {
+        if (out.size() >= MAX_PEERS_PER_NODE) break;
+        if (pj.addr.data() == nullptr) continue;
+        std::string addr(pj.addr);
 
         // Filter out non-address strings
         bool looks_like_addr = false;
@@ -654,7 +825,6 @@ static std::vector<PeerInfo> parse_peers(const std::string& json) {
         if (!looks_like_addr || addr == "addr" || addr.find("feefilter") != std::string::npos ||
             addr.find("alert") != std::string::npos || addr.find("getaddr") != std::string::npos ||
             addr.find("block") != std::string::npos || addr.find("cmpctblock") != std::string::npos) {
-            pos = q2 + 1;
             continue;
         }
 
@@ -662,41 +832,23 @@ static std::vector<PeerInfo> parse_peers(const std::string& json) {
         strncpy(p.addr, addr.c_str(), sizeof(p.addr)-1);
         std::string ip = normalize_addr(addr);
         strncpy(p.ip, ip.c_str(), sizeof(p.ip)-1);
-        p.nodeid = -1;
-        // extract id near this addr
-        size_t idpos = json.rfind("\"id\"", pos);
-        if (idpos != std::string::npos && idpos > pos - 200) {
-            size_t colon = json.find(':', idpos);
-            if (colon != std::string::npos) p.nodeid = std::atoi(json.c_str() + colon + 1);
-        }
+        p.nodeid = pj.has_id ? pj.id : -1;
 
-        // servicesnames must appear soon after this addr
-        size_t sn = json.find("\"servicesnames\"", pos);
-        if (sn != std::string::npos && sn < pos + 8000) {
-            size_t arr = json.find('[', sn);
-            size_t endarr = json.find(']', arr);
-            if (arr != std::string::npos && endarr != std::string::npos) {
-                std::string names = json.substr(arr, endarr - arr);
-                bool bit28 = names.find("2^28") != std::string::npos ||
-                             names.find("268435456") != std::string::npos;
-                bool bit27 = names.find("2^27") != std::string::npos ||
-                             names.find("134217728") != std::string::npos;
-                p.has_blake2b = names.find(BLAKE2B_FLAG) != std::string::npos || bit28;
-                p.has_rdts    = names.find(RDTS_FLAG) != std::string::npos || bit27 || bit28;
-            }
+        if (pj.servicesnames.data() != nullptr) {
+            std::string_view names = pj.servicesnames;
+            bool bit28 = names.find("2^28") != std::string_view::npos ||
+                         names.find("268435456") != std::string_view::npos;
+            bool bit27 = names.find("2^27") != std::string_view::npos ||
+                         names.find("134217728") != std::string_view::npos;
+            p.has_blake2b = names.find(BLAKE2B_FLAG) != std::string_view::npos || bit28;
+            p.has_rdts    = names.find(RDTS_FLAG) != std::string_view::npos || bit27 || bit28;
         }
-        // extract subver near this addr
-        size_t sv = json.find("\"subver\"", pos);
-        if (sv != std::string::npos && sv < pos + 8000) {
-            size_t q1 = json.find('"', sv + 8);
-            size_t q2 = (q1 != std::string::npos) ? json.find('"', q1+1) : std::string::npos;
-            if (q1 != std::string::npos && q2 != std::string::npos) {
-                std::string s = json.substr(q1+1, std::min((size_t)16, q2-q1-1));
-                strncpy(p.subver, s.c_str(), sizeof(p.subver)-1);
-            }
+        if (pj.subver.data() != nullptr) {
+            std::string s(pj.subver.substr(0, 16));
+            strncpy(p.subver, s.c_str(), sizeof(p.subver)-1);
         }
         out.push_back(p);
-        pos = q2 + 1;
+        objs.push_back(pj);
     }
     return out;
 }
@@ -765,6 +917,7 @@ static void scanner_thread(NodeConfig cfg, int node_idx, int gen) {
         std::string net_resp  = rpc_call(cfg, "getnetworkinfo");
         std::string chain_resp = rpc_call(cfg, "getblockchaininfo");
         std::vector<PeerInfo> peers;
+        std::vector<PeerJson> peer_objs;  // same order as peers
         std::string err;
         int reported_connections = -1;
         int blocks_height = -1;
@@ -773,7 +926,7 @@ static void scanner_thread(NodeConfig cfg, int node_idx, int gen) {
         if (peer_resp.empty()) {
             err = "RPC failed";
         } else {
-            peers = parse_peers(peer_resp);
+            peers = parse_peers(peer_resp, peer_objs);
         }
 
         if (!chain_resp.empty()) {
@@ -803,7 +956,8 @@ static void scanner_thread(NodeConfig cfg, int node_idx, int gen) {
         int banned = 0;
         int total = (int)peers.size();
         int banned_this_pass = 0;
-        for (auto& p : peers) {
+        for (size_t pi = 0; pi < peers.size(); ++pi) {
+            auto& p = peers[pi];
             bool is_keep = false;
             for (const auto& k : cfg.keep_peers) {
                 std::string pa = p.addr, ka = k;
@@ -835,7 +989,7 @@ static void scanner_thread(NodeConfig cfg, int node_idx, int gen) {
             }
             if (!is_keep && !is_inject &&
                 (normalize_addr(p.addr) == "127.0.0.1" || normalize_addr(p.addr) == "::1")) {
-                if (is_mutual_local(p.addr, peer_resp, node_idx)) {
+                if (is_mutual_local(p.addr, peer_objs[pi], node_idx)) {
                     is_keep = true;  // mutual internal pair
                 } else {
                     int& g = local_grace[p.addr];
@@ -892,7 +1046,7 @@ static void scanner_thread(NodeConfig cfg, int node_idx, int gen) {
         }
         ensure_keep_and_inject(cfg, peers);
 
-        update_tracking(peers, peer_resp);
+        update_tracking(peers, peer_objs);
         if (scan_counter % 60 == 0) write_csv();
 
         pthread_mutex_lock(&shm->mutex);
@@ -996,9 +1150,14 @@ int main(int argc, char** argv) {
     load_peer_db();
 
     std::thread db_saver([] {
+        int since_forced = 0;
         while (running.load()) {
-            std::this_thread::sleep_for(std::chrono::seconds(60));
-            if (running.load()) save_peer_db();
+            std::this_thread::sleep_for(std::chrono::seconds(DB_SAVE_INTERVAL_SEC));
+            if (!running.load()) break;
+            since_forced += DB_SAVE_INTERVAL_SEC;
+            bool force = since_forced >= DB_FORCED_SAVE_INTERVAL_SEC;
+            if (force) since_forced = 0;
+            save_peer_db(force);
         }
     });
 
@@ -1028,7 +1187,7 @@ int main(int argc, char** argv) {
     running.store(false);
     shm->daemon_running.store(false);
     save_dry_run();
-    save_peer_db();
+    save_peer_db(true);
     for (auto& t : scanner_threads) if (t.joinable()) t.join();
     if (db_saver.joinable()) db_saver.join();
     if (watcher.joinable()) watcher.join();
