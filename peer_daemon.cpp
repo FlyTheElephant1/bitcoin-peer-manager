@@ -377,20 +377,27 @@ static void load_peer_db() {
     std::string line;
     while (std::getline(f, line)) {
         if (line.empty() || line[0] == '#') continue;
-        // format: ip|first_resp|conn_sec|last_ann|last_addr
-        size_t p1 = line.find('|');
-        if (p1 == std::string::npos) continue;
-        size_t p2 = line.find('|', p1+1);
-        size_t p3 = line.find('|', p2+1);
-        size_t p4 = line.find('|', p3+1);
-        if (p2 == std::string::npos || p3 == std::string::npos) continue;
-        std::string ip = line.substr(0, p1);
+        // format: key|first_resp|conn_sec|last_ann|last_addr|json
+        // key is peer_key() = "ip|subver", so a line has 7 columns.
+        // save_peer_db turns '|' in the JSON into ' ', so only the separators are '|'.
+        std::vector<std::string> col;
+        size_t start = 0;
+        while (true) {
+            size_t bar = line.find('|', start);
+            col.push_back(line.substr(start, bar == std::string::npos ? std::string::npos : bar - start));
+            if (bar == std::string::npos) break;
+            start = bar + 1;
+        }
+        // Other column counts are lines written after an older load_peer_db
+        // misread the file (key without subver); their keys never match.
+        if (col.size() != 7) continue;
         PeerTrack t;
-        t.first_responder_count = std::atoi(line.c_str() + p1 + 1);
-        t.connected_seconds = std::atoi(line.c_str() + p2 + 1);
-        t.last_block_announcement = std::atoi(line.c_str() + p3 + 1);
-        if (p4 != std::string::npos) t.last_addr = line.substr(p4 + 1);
-        peer_registry[ip] = t;
+        t.first_responder_count = std::atoi(col[2].c_str());
+        t.connected_seconds = std::atoi(col[3].c_str());
+        t.last_block_announcement = std::atoi(col[4].c_str());
+        t.last_addr = col[5];
+        t.latest_json = col[6];
+        peer_registry[col[0] + "|" + col[1]] = t;
     }
 }
 
