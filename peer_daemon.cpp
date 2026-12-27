@@ -29,6 +29,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <thread>
+#include <functional>
 
 // =============================================================================
 // Shared memory layout
@@ -133,6 +134,7 @@ struct PeerTrack {
     float score_per_100 = 0;
     std::string latest_json;
     std::string last_addr;
+    size_t stable_hash = 0;  // non-timer hash of this key's peers, not stored in peers.db
 };
 static std::string peer_key(const PeerInfo& p) {
     // Key by IP + subver. Same IP with same subver is treated as one node.
@@ -160,7 +162,27 @@ struct PeerJson {
     bool has_id = false;
     bool has_announcement = false;
     uint32_t last_block_announcement = 0;
+    size_t stable_hash = 0;          // hash of the fields not in TIMER_FIELDS
 };
+
+// Fields that move on every scan (clocks, byte and ping counters, sync
+// progress). They are still kept in latest_json, but a change in them alone
+// does not make a registry entry dirty.
+static bool is_timer_field(std::string_view key) {
+    static const char* TIMER_FIELDS[] = {
+        "lastsend", "lastrecv", "last_transaction", "last_block",
+        "bytessent", "bytesrecv", "bytessent_per_msg", "bytesrecv_per_msg",
+        "cpu_load", "conntime", "timeoffset", "pingtime", "minping", "pingwait",
+        "presynced_headers", "synced_headers", "synced_blocks", "inflight",
+        "addr_processed", "addr_rate_limited",
+    };
+    for (const char* f : TIMER_FIELDS) if (key == f) return true;
+    return false;
+}
+
+static void hash_mix(size_t& h, std::string_view v) {
+    h ^= std::hash<std::string_view>{}(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+}
 
 static const size_t JSON_NPOS = std::string_view::npos;
 
@@ -234,6 +256,10 @@ static std::string_view json_str_inner(std::string_view v) {
 // Parses one peer object at s[i], fills pj. Returns end index or JSON_NPOS.
 static size_t parse_peer_object(std::string_view s, size_t i, PeerJson& pj) {
     size_t end = json_for_each_field(s, i, [&](std::string_view key, std::string_view val) {
+        if (!is_timer_field(key)) {
+            hash_mix(pj.stable_hash, key);
+            hash_mix(pj.stable_hash, val);
+        }
         if (key == "id") {
             pj.id = std::atoi(std::string(val).c_str());
             pj.has_id = true;
@@ -304,6 +330,8 @@ static uint32_t scan_counter = 0;
 // Extract a port from an address string
 static std::string normalize_addr(const std::string& raw);
 static const char* PEER_DB = "peers.db";
+static const int DB_SAVE_INTERVAL_SEC = 60;        // write if dirty
+static const int DB_FORCED_SAVE_INTERVAL_SEC = 600; // write timers even if not dirty
 
 static std::string port_of(const std::string& addr) {
     auto c = addr.rfind(':');
@@ -366,9 +394,11 @@ static void load_peer_db() {
     }
 }
 
-static void save_peer_db() {
+// Writes peers.db when something other than a timer changed, or when forced
+// (periodic flush of connected_seconds and friends, and shutdown).
+static void save_peer_db(bool force = false) {
     std::lock_guard<std::mutex> lock(registry_mutex);
-    if (!registry_dirty) return;
+    if (!registry_dirty && !force) return;
     std::ofstream f(PEER_DB, std::ios::trunc);
     if (!f) return;
     f << "# key|first_resp|conn_sec|last_announcement|last_addr|json\n";
@@ -384,23 +414,42 @@ static void save_peer_db() {
 static void update_tracking(std::vector<PeerInfo>& peers, const std::vector<PeerJson>& objs) {
     std::lock_guard<std::mutex> lock(registry_mutex);
     scan_counter++;
+    // Several connections can share one key (e.g. inbound onion peers all show
+    // as 127.0.0.1 with the same subver). Combine their non-timer hashes per
+    // key, order independent, so they do not mark the entry dirty every scan.
+    // addr is part of the hash, so a change of last_addr is covered too.
+    std::vector<std::string> keys;
+    keys.reserve(peers.size());
+    std::unordered_map<std::string, size_t> key_hash;
+    for (size_t i = 0; i < peers.size(); ++i) {
+        keys.push_back(peer_key(peers[i]));
+        key_hash[keys.back()] += objs[i].stable_hash;
+    }
     for (size_t i = 0; i < peers.size(); ++i) {
         auto& p = peers[i];
         const PeerJson& pj = objs[i];
-        auto& t = peer_registry[peer_key(p)];
-        registry_dirty = true;
+        bool changed = peer_registry.find(keys[i]) == peer_registry.end();
+        auto& t = peer_registry[keys[i]];
+        // timer-like: counted, but only flushed with the next real change or forced save
         t.connected_seconds += SCAN_INTERVAL_SEC;
         t.last_seen_scan = scan_counter;
         t.last_addr = p.addr;
         // keep the full peer JSON object for peers.db / the display
         t.latest_json.assign(pj.obj.data(), pj.obj.size());
+        size_t h = key_hash[keys[i]];
+        if (t.stable_hash != h) {
+            t.stable_hash = h;
+            changed = true;
+        }
         if (pj.has_announcement) {
             uint32_t ts = pj.last_block_announcement;
             if (ts > t.last_block_announcement && ts > 0) {
                 t.first_responder_count++;
                 t.last_block_announcement = ts;
+                changed = true;
             }
         }
+        if (changed) registry_dirty = true;
         p.first_responder_count = t.first_responder_count;
         p.connected_seconds = t.connected_seconds;
         float blocks_seen = std::max(1.0f, t.connected_seconds / 600.0f);
@@ -1094,9 +1143,14 @@ int main(int argc, char** argv) {
     load_peer_db();
 
     std::thread db_saver([] {
+        int since_forced = 0;
         while (running.load()) {
-            std::this_thread::sleep_for(std::chrono::seconds(60));
-            if (running.load()) save_peer_db();
+            std::this_thread::sleep_for(std::chrono::seconds(DB_SAVE_INTERVAL_SEC));
+            if (!running.load()) break;
+            since_forced += DB_SAVE_INTERVAL_SEC;
+            bool force = since_forced >= DB_FORCED_SAVE_INTERVAL_SEC;
+            if (force) since_forced = 0;
+            save_peer_db(force);
         }
     });
 
@@ -1126,7 +1180,7 @@ int main(int argc, char** argv) {
     running.store(false);
     shm->daemon_running.store(false);
     save_dry_run();
-    save_peer_db();
+    save_peer_db(true);
     for (auto& t : scanner_threads) if (t.joinable()) t.join();
     if (db_saver.joinable()) db_saver.join();
     if (watcher.joinable()) watcher.join();
